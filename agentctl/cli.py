@@ -15,14 +15,15 @@ from agentctl.git import (
     branch_exists,
     delete_local_branch,
     delete_remote_branch,
-    ensure_repo_root_cwd,
     fetch_origin,
+    get_ahead_behind,
     get_current_branch,
     get_repo_root,
     list_branches,
     resolve_base_ref,
     sync_branch,
     worktree_add,
+    worktree_is_dirty,
     worktree_list_human,
     worktree_list_porcelain,
     worktree_prune,
@@ -34,6 +35,18 @@ from agentctl.gh_ops import (
     get_pr_comments,
     get_pr_for_branch,
 )
+from agentctl.manifest import (
+    ManifestEntry,
+    add_entry,
+    ensure_gitignore_entries,
+    load_manifest,
+    now_iso,
+    remove_entry,
+    save_manifest,
+    validate_worktree_name,
+    write_agent_context,
+    Manifest,
+)
 from agentctl.model import SyncResult
 
 app = typer.Typer(
@@ -44,7 +57,7 @@ app = typer.Typer(
 
 # Commands that mutate repo topology — denied in agent mode.
 # Note: "sync" is NOT in this list because it's an allowed safe mutation for agents.
-_USER_ONLY = {"init", "rm", "clean", "reset"}
+_USER_ONLY = {"init", "rm", "clean", "reset", "add"}
 
 
 def _check_agent_mode(command: str) -> None:
@@ -79,6 +92,11 @@ def _main(
     """agentctl — Git worktree bootstrapper for agentic workflows."""
 
 
+def _get_root() -> str:
+    """Get repo root (no chdir)."""
+    return get_repo_root()
+
+
 # ---- init ------------------------------------------------------------------
 
 @app.command()
@@ -97,16 +115,27 @@ def init(
         None, "--base", "-b",
         help="Base ref (e.g. origin/main). Auto-detected if omitted.",
     ),
+    names: Optional[str] = typer.Option(
+        None, "--names",
+        help="Comma-separated worktree names (e.g. 'auth-fix,api-refactor').",
+    ),
+    no_interactive: bool = typer.Option(
+        False, "--no-interactive",
+        help="Skip interactive prompts, fall back to task-{i} naming.",
+    ),
 ) -> None:
     """Initialize worktrees for agentic tasks."""
     _check_agent_mode("init")
 
-    root = ensure_repo_root_cwd()
+    root = _get_root()
     root_path = Path(root)
 
     if count < 1:
         print("Error: --count must be >= 1.", file=sys.stderr)
         raise SystemExit(1)
+
+    # Resolve names
+    name_list = _resolve_names(count, names, no_interactive)
 
     base_ref = resolve_base_ref(root, base)
     wt_dir = root_path / workdir
@@ -119,6 +148,9 @@ def init(
 
     wt_dir.mkdir(parents=True, exist_ok=True)
 
+    # Ensure .gitignore entries
+    ensure_gitignore_entries(root, [f"{workdir}/", ".agentctl/"])
+
     print("Pruning stale worktrees...")
     worktree_prune(root)
 
@@ -127,8 +159,7 @@ def init(
 
     print("Creating worktrees...")
     created = 0
-    for i in range(1, count + 1):
-        name = f"task-{i}"
+    for name in name_list:
         branch = f"{prefix}/{name}"
         rel_path = f"{workdir}/{name}"
         abs_path = root_path / rel_path
@@ -147,9 +178,152 @@ def init(
 
         print(f"  + {rel_path}  (branch {branch})")
         worktree_add(rel_path, branch, base_ref, root)
+
+        entry = ManifestEntry(
+            name=name,
+            branch=branch,
+            path=rel_path,
+            prefix=prefix,
+            base_ref=base_ref,
+            created_at=now_iso(),
+        )
+        add_entry(root, entry)
+        write_agent_context(root, entry)
         created += 1
 
     print(f"\nCreated {created} worktree(s).\n")
+    print(worktree_list_human(root))
+
+
+def _resolve_names(
+    count: int,
+    names_opt: str | None,
+    no_interactive: bool,
+) -> list[str]:
+    """Resolve worktree names from --names, interactive prompt, or defaults."""
+    if names_opt:
+        name_list = [n.strip() for n in names_opt.split(",") if n.strip()]
+        if len(name_list) != count:
+            print(
+                f"Error: --names has {len(name_list)} name(s), but --count is {count}.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        for n in name_list:
+            if not validate_worktree_name(n):
+                print(
+                    f"Error: invalid worktree name '{n}'. "
+                    "Use alphanumeric characters, hyphens, and underscores.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+        return name_list
+
+    # Interactive naming if TTY and not --no-interactive
+    if not no_interactive and sys.stdin.isatty():
+        name_list = []
+        for i in range(1, count + 1):
+            default = f"task-{i}"
+            try:
+                raw = input(f"  Name for worktree {i} [{default}]: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                raw = ""
+            name = raw if raw else default
+            if not validate_worktree_name(name):
+                print(
+                    f"Error: invalid worktree name '{name}'. "
+                    "Use alphanumeric characters, hyphens, and underscores.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+            name_list.append(name)
+        return name_list
+
+    # Default: task-1, task-2, ...
+    return [f"task-{i}" for i in range(1, count + 1)]
+
+
+# ---- add -------------------------------------------------------------------
+
+@app.command()
+def add(
+    name: str = typer.Argument(..., help="Worktree name (e.g. auth-fix)."),
+    prefix: str = typer.Option(
+        "agent", "--prefix", "-p", help="Branch prefix."
+    ),
+    workdir: str = typer.Option(
+        "worktrees", "--workdir", "-w",
+        help="Worktrees directory (relative to repo root).",
+    ),
+    base: Optional[str] = typer.Option(
+        None, "--base", "-b",
+        help="Base ref (auto-detected if omitted).",
+    ),
+) -> None:
+    """Add a single named worktree."""
+    _check_agent_mode("add")
+
+    if not validate_worktree_name(name):
+        print(
+            f"Error: invalid worktree name '{name}'. "
+            "Use alphanumeric characters, hyphens, and underscores.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    root = _get_root()
+    root_path = Path(root)
+
+    # Read prefix/workdir from manifest if available
+    manifest = load_manifest(root)
+    if manifest:
+        workdir = manifest.workdir
+        if manifest.entries:
+            prefix = manifest.entries[0].prefix
+
+    # Check for duplicate name
+    if manifest:
+        existing_names = {e.name for e in manifest.entries}
+        if name in existing_names:
+            print(f"Error: worktree '{name}' already exists in manifest.", file=sys.stderr)
+            raise SystemExit(1)
+
+    base_ref = resolve_base_ref(root, base)
+    branch = f"{prefix}/{name}"
+    rel_path = f"{workdir}/{name}"
+    abs_path = root_path / rel_path
+
+    if abs_path.exists():
+        print(f"Error: directory already exists: {rel_path}", file=sys.stderr)
+        raise SystemExit(1)
+
+    if branch_exists(branch, root):
+        print(f"Error: branch '{branch}' already exists.", file=sys.stderr)
+        raise SystemExit(1)
+
+    # Ensure directories and gitignore
+    (root_path / workdir).mkdir(parents=True, exist_ok=True)
+    ensure_gitignore_entries(root, [f"{workdir}/", ".agentctl/"])
+
+    print(f"Fetching origin...")
+    fetch_origin(root)
+
+    print(f"Creating worktree: {rel_path}  (branch {branch})")
+    worktree_add(rel_path, branch, base_ref, root)
+
+    entry = ManifestEntry(
+        name=name,
+        branch=branch,
+        path=rel_path,
+        prefix=prefix,
+        base_ref=base_ref,
+        created_at=now_iso(),
+    )
+    add_entry(root, entry)
+    write_agent_context(root, entry)
+
+    print(f"Added worktree '{name}'.\n")
     print(worktree_list_human(root))
 
 
@@ -173,12 +347,16 @@ def sync(
         False, "--json",
         help="Output as structured JSON.",
     ),
+    all_worktrees: bool = typer.Option(
+        False, "--all",
+        help="Sync all managed worktrees.",
+    ),
 ) -> None:
     """Sync current branch with base (fetch + rebase/merge).
 
     Keeps long-running agent branches up-to-date. Allowed in agent mode.
     """
-    root = ensure_repo_root_cwd()
+    root = _get_root()
 
     if strategy not in ("rebase", "merge"):
         print(
@@ -186,6 +364,10 @@ def sync(
             file=sys.stderr,
         )
         raise SystemExit(1)
+
+    if all_worktrees:
+        _sync_all(root, base, strategy, autostash, json_output)
+        return
 
     # Fetch first
     if not json_output:
@@ -213,7 +395,6 @@ def sync(
     )
 
     # Determine if anything changed
-    # If message contains "Already up to date" or similar, changed=False
     changed = "up to date" not in message.lower() and "up-to-date" not in message.lower()
 
     result = SyncResult(
@@ -245,12 +426,12 @@ def sync(
         )
     else:
         if success:
-            status = "✓" if changed else "✓ (already up to date)"
+            status = "[OK]" if changed else "[OK] (already up to date)"
             print(f"{status} Branch '{branch}' synced with '{base_ref}'")
             if message and changed:
                 print(f"\n{message}")
         else:
-            print(f"✗ Sync failed", file=sys.stderr)
+            print(f"[FAIL] Sync failed", file=sys.stderr)
             if message:
                 print(f"\n{message}", file=sys.stderr)
             if conflicts:
@@ -259,6 +440,85 @@ def sync(
                     file=sys.stderr,
                 )
             raise SystemExit(1)
+
+
+def _sync_all(
+    root: str,
+    base: str | None,
+    strategy: str,
+    autostash: bool,
+    json_output: bool,
+) -> None:
+    """Sync all managed worktrees."""
+    root_path = Path(root)
+
+    if not json_output:
+        print("Fetching origin...")
+    fetch_origin(root)
+
+    base_ref = resolve_base_ref(root, base)
+
+    # Discover worktrees: manifest first, fall back to porcelain
+    manifest = load_manifest(root)
+    wt_paths: list[tuple[str, str]] = []  # (name, abs_path)
+    if manifest and manifest.entries:
+        for entry in manifest.entries:
+            abs_p = str(root_path / entry.path)
+            if Path(abs_p).exists():
+                wt_paths.append((entry.name, abs_p))
+    else:
+        worktrees = worktree_list_porcelain(root)
+        for wt in worktrees:
+            if wt.bare:
+                continue
+            wt_p = Path(wt.path)
+            # Skip main worktree
+            if str(wt_p) == str(root_path):
+                continue
+            wt_paths.append((wt.branch or wt.path, wt.path))
+
+    if not wt_paths:
+        print("No managed worktrees found to sync.")
+        return
+
+    results = []
+    for name, abs_path in wt_paths:
+        branch = get_current_branch(abs_path)
+        if branch is None:
+            results.append({"name": name, "success": False, "message": "detached HEAD"})
+            if not json_output:
+                print(f"  [FAIL] {name}: detached HEAD, skipping")
+            continue
+
+        if not json_output:
+            print(f"  Syncing {name} ({branch}) with {base_ref}...")
+
+        success, message, conflicts = sync_branch(
+            base_ref, strategy=strategy, autostash=autostash, cwd=abs_path,
+        )
+        changed = "up to date" not in message.lower() and "up-to-date" not in message.lower()
+
+        results.append({
+            "name": name,
+            "branch": branch,
+            "success": success,
+            "changed": changed,
+            "conflicts": conflicts,
+            "message": message,
+        })
+
+        if not json_output:
+            if success:
+                status = "[OK]" if changed else "[OK] (up to date)"
+                print(f"  {status} {name}")
+            else:
+                print(f"  [FAIL] {name}: sync failed", file=sys.stderr)
+
+    if json_output:
+        print(json.dumps(results, indent=2))
+    else:
+        ok = sum(1 for r in results if r["success"])
+        print(f"\nSynced {ok}/{len(results)} worktree(s).")
 
 
 # ---- list ------------------------------------------------------------------
@@ -270,24 +530,100 @@ def list_cmd(
     ),
 ) -> None:
     """List all worktrees."""
-    root = ensure_repo_root_cwd()
+    root = _get_root()
+
+    worktrees = worktree_list_porcelain(root)
+    manifest = load_manifest(root)
+    base_ref = resolve_base_ref(root, None)
+
+    # Build a name lookup from manifest
+    name_map: dict[str, str] = {}
+    if manifest:
+        for entry in manifest.entries:
+            abs_p = str(Path(root) / entry.path)
+            name_map[abs_p] = entry.name
 
     if json_output:
-        worktrees = worktree_list_porcelain(root)
         data = {
             "repo_root": root,
-            "worktrees": [
-                {
-                    "path": wt.path,
-                    "branch": wt.branch,
-                    **({"head_commit": wt.head} if wt.head else {}),
-                }
-                for wt in worktrees
-            ],
+            "worktrees": [],
         }
+        for wt in worktrees:
+            dirty, _ = worktree_is_dirty(wt.path) if not wt.bare else (False, "")
+            ahead, behind = (0, 0)
+            if wt.branch and not wt.bare:
+                ahead, behind = get_ahead_behind(wt.branch, base_ref, root)
+            entry: dict = {
+                "path": wt.path,
+                "branch": wt.branch,
+                **({"head_commit": wt.head} if wt.head else {}),
+                **({"name": name_map[wt.path]} if wt.path in name_map else {}),
+                "dirty": dirty,
+                "ahead": ahead,
+                "behind": behind,
+            }
+            data["worktrees"].append(entry)
         print(json.dumps(data, indent=2))
     else:
+        _print_rich_table(root, worktrees, name_map, base_ref)
+
+
+def _print_rich_table(
+    root: str,
+    worktrees: list,
+    name_map: dict[str, str],
+    base_ref: str,
+) -> None:
+    """Print a rich table of worktrees with status info."""
+    try:
+        from rich.console import Console
+        from rich.table import Table
+    except ImportError:
+        # Fallback to plain output if rich not available
         print(worktree_list_human(root))
+        return
+
+    console = Console()
+    table = Table(title="Worktrees")
+    table.add_column("Name", style="bold")
+    table.add_column("Branch")
+    table.add_column("Status")
+    table.add_column("Ahead/Behind")
+    table.add_column("Path")
+
+    root_path = Path(root)
+
+    for wt in worktrees:
+        # Skip bare/main worktree
+        if wt.bare or str(Path(wt.path)) == str(root_path):
+            continue
+
+        name = name_map.get(wt.path, Path(wt.path).name)
+        branch = wt.branch or "(detached)"
+
+        dirty, _ = worktree_is_dirty(wt.path)
+        if dirty:
+            status = "[red]dirty[/red]"
+        else:
+            status = "[green]clean[/green]"
+
+        ahead, behind = (0, 0)
+        if wt.branch:
+            ahead, behind = get_ahead_behind(wt.branch, base_ref, root)
+        if ahead > 0:
+            ab_str = f"[yellow]+{ahead}[/yellow] / -{behind}"
+        else:
+            ab_str = f"+{ahead} / -{behind}"
+
+        # Show relative path
+        try:
+            rel = str(Path(wt.path).relative_to(root_path))
+        except ValueError:
+            rel = wt.path
+
+        table.add_row(name, branch, status, ab_str, rel)
+
+    console.print(table)
 
 
 # ---- clean -----------------------------------------------------------------
@@ -297,7 +633,7 @@ def clean() -> None:
     """Prune stale worktree references."""
     _check_agent_mode("clean")
 
-    root = ensure_repo_root_cwd()
+    root = _get_root()
     worktree_prune(root)
     print("Pruned. Current worktrees:\n")
     print(worktree_list_human(root))
@@ -307,17 +643,39 @@ def clean() -> None:
 
 @app.command()
 def rm(
-    name: str = typer.Argument(help="Worktree name (e.g. task-2) or path."),
+    name: Optional[str] = typer.Argument(
+        None, help="Worktree name (e.g. task-2) or path. Interactive selection if omitted.",
+    ),
     workdir: str = typer.Option(
         "worktrees", "--workdir", "-w",
         help="Worktrees directory (used to resolve short names).",
     ),
+    force: bool = typer.Option(
+        False, "--force", "-f",
+        help="Force remove even with uncommitted changes.",
+    ),
+    delete_remote: bool = typer.Option(
+        False, "--delete-remote",
+        help="Also delete the remote branch.",
+    ),
 ) -> None:
-    """Remove a worktree."""
+    """Remove a worktree (with branch cleanup)."""
     _check_agent_mode("rm")
 
-    root = ensure_repo_root_cwd()
+    root = _get_root()
     root_path = Path(root)
+
+    # If name not provided, try interactive selection
+    if name is None:
+        name = _interactive_select_worktree(root, workdir)
+        if name is None:
+            print("Error: specify a worktree name.", file=sys.stderr)
+            raise SystemExit(1)
+
+    # Read workdir from manifest if available
+    manifest = load_manifest(root)
+    if manifest:
+        workdir = manifest.workdir
 
     # Slash or leading dot → treat as explicit path; otherwise resolve under workdir
     if "/" in name or name.startswith("."):
@@ -330,14 +688,113 @@ def rm(
         print(f"Error: no such worktree directory: {rel_path}", file=sys.stderr)
         raise SystemExit(1)
 
+    # Check dirty state
+    dirty, status_output = worktree_is_dirty(str(abs_path))
+    if dirty and not force:
+        print(
+            f"Error: worktree '{name}' has uncommitted changes:\n"
+            f"{status_output}\n\n"
+            "Use --force to remove anyway.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    # Determine branch to clean up
+    branch = _resolve_branch_for_rm(root, name, str(abs_path), manifest)
+
     print(f"Removing worktree: {rel_path}")
-    worktree_remove(rel_path, root)
+    worktree_remove(rel_path, root, force=force)
+
+    # Delete local branch
+    if branch:
+        print(f"Deleting branch: {branch}")
+        delete_local_branch(branch, root)
+
+    # Delete remote branch
+    if branch and delete_remote:
+        print(f"Deleting remote branch: origin/{branch}")
+        if not delete_remote_branch(branch, "origin", root):
+            print("  (not found or already deleted)")
+
+    # Remove from manifest
+    # Use the short name (strip workdir prefix if needed)
+    short_name = name if "/" not in name else Path(name).name
+    remove_entry(root, short_name)
 
     print("Pruning...")
     worktree_prune(root)
 
     print("\nCurrent worktrees:")
     print(worktree_list_human(root))
+
+
+def _resolve_branch_for_rm(
+    root: str,
+    name: str,
+    abs_path: str,
+    manifest,
+) -> str | None:
+    """Look up the branch for a worktree being removed."""
+    # Try manifest first
+    if manifest:
+        short = name if "/" not in name else Path(name).name
+        for entry in manifest.entries:
+            if entry.name == short:
+                return entry.branch
+
+    # Fall back to porcelain
+    worktrees = worktree_list_porcelain(root)
+    # Normalize for comparison
+    abs_norm = str(Path(abs_path).resolve())
+    for wt in worktrees:
+        wt_norm = str(Path(wt.path).resolve())
+        if wt_norm == abs_norm and wt.branch:
+            return wt.branch
+
+    return None
+
+
+def _interactive_select_worktree(root: str, workdir: str) -> str | None:
+    """Interactive worktree selection using questionary, or None."""
+    if not sys.stdin.isatty():
+        return None
+
+    # Gather choices from manifest or filesystem
+    manifest = load_manifest(root)
+    choices: list[str] = []
+    if manifest and manifest.entries:
+        choices = [e.name for e in manifest.entries]
+    else:
+        wt_dir = Path(root) / workdir
+        if wt_dir.exists():
+            choices = [
+                d.name for d in sorted(wt_dir.iterdir()) if d.is_dir()
+            ]
+
+    if not choices:
+        print("No worktrees found.", file=sys.stderr)
+        return None
+
+    try:
+        import questionary
+        result = questionary.select(
+            "Select worktree to remove:",
+            choices=choices,
+        ).ask()
+        return result
+    except ImportError:
+        # Fallback: simple numbered list
+        print("Select worktree to remove:")
+        for i, c in enumerate(choices, 1):
+            print(f"  {i}) {c}")
+        try:
+            raw = input("Choice [1]: ").strip()
+            idx = int(raw) - 1 if raw else 0
+            if 0 <= idx < len(choices):
+                return choices[idx]
+        except (ValueError, EOFError, KeyboardInterrupt):
+            pass
+        return None
 
 
 # ---- reset -----------------------------------------------------------------
@@ -372,6 +829,14 @@ def reset(
         None, "--base", "-b",
         help="Base ref for recreated worktrees (if --recreate).",
     ),
+    names: Optional[str] = typer.Option(
+        None, "--names",
+        help="Comma-separated names for recreated worktrees (if --recreate).",
+    ),
+    no_interactive: bool = typer.Option(
+        False, "--no-interactive",
+        help="Skip interactive prompts during recreate.",
+    ),
 ) -> None:
     """Reset agent worktrees and branches.
 
@@ -389,9 +854,12 @@ def reset(
         )
         raise SystemExit(1)
 
-    root = ensure_repo_root_cwd()
+    root = _get_root()
     root_path = Path(root)
     wt_dir = root_path / workdir
+
+    # Read manifest for branch discovery
+    manifest = load_manifest(root)
 
     print(f"Repo root:       {root}")
     print(f"Worktrees dir:   {workdir}")
@@ -415,7 +883,7 @@ def reset(
                 wt_path.relative_to(wt_dir)
                 # It's under workdir, remove it
                 print(f"  - {wt.path}")
-                worktree_remove(wt.path, root)
+                worktree_remove(wt.path, root, force=True)
                 removed_count += 1
             except ValueError:
                 # Not under workdir, skip
@@ -428,13 +896,23 @@ def reset(
     worktree_prune(root)
     print()
 
-    # Step 3: Delete local branches matching prefix/task-*
-    print(f"Deleting local branches matching '{prefix}/task-*'...")
-    branch_pattern = f"{prefix}/task-*"
-    local_branches = list_branches(branch_pattern, root)
+    # Step 3: Delete local branches — from manifest first, fall back to glob
+    branches_to_delete: list[str] = []
+    if manifest and manifest.entries:
+        branches_to_delete = [e.branch for e in manifest.entries]
+        print(f"Deleting local branches from manifest ({len(branches_to_delete)})...")
+    else:
+        branch_pattern = f"{prefix}/task-*"
+        branches_to_delete = list_branches(branch_pattern, root)
+        print(f"Deleting local branches matching '{prefix}/task-*'...")
+
+    # Also pick up any glob-pattern branches not in manifest
+    glob_branches = list_branches(f"{prefix}/*", root)
+    all_branches = list(dict.fromkeys(branches_to_delete + glob_branches))
+
     deleted_local = 0
-    if local_branches:
-        for branch in local_branches:
+    if all_branches:
+        for branch in all_branches:
             print(f"  - {branch}")
             if delete_local_branch(branch, root):
                 deleted_local += 1
@@ -445,20 +923,22 @@ def reset(
 
     # Step 4: Optionally delete remote branches
     if delete_remote:
-        print(f"Deleting remote branches matching '{prefix}/task-*'...")
-        # For each local branch we found, try to delete it from origin
+        print(f"Deleting remote branches...")
         deleted_remote = 0
-        if local_branches:
-            for branch in local_branches:
-                # Extract the branch name without prefix (e.g., "agent/task-1" -> "agent/task-1")
+        if all_branches:
+            for branch in all_branches:
                 print(f"  - origin/{branch}")
                 if delete_remote_branch(branch, "origin", root):
                     deleted_remote += 1
                 else:
-                    # Might not exist on remote, that's okay
                     print(f"    (not found or already deleted)")
         print(f"Deleted {deleted_remote} remote branch(es).")
         print()
+
+    # Clear manifest
+    if manifest:
+        manifest.entries = []
+        save_manifest(root, manifest)
 
     # Step 5: Optionally recreate worktrees
     if recreate:
@@ -469,6 +949,7 @@ def reset(
             print("Error: --count must be >= 1.", file=sys.stderr)
             raise SystemExit(1)
 
+        name_list = _resolve_names(count, names, no_interactive)
         base_ref = resolve_base_ref(root, base)
         wt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -480,10 +961,9 @@ def reset(
 
         print("Creating worktrees...")
         created = 0
-        for i in range(1, count + 1):
-            name = f"task-{i}"
-            branch = f"{prefix}/{name}"
-            rel_path = f"{workdir}/{name}"
+        for wt_name in name_list:
+            branch = f"{prefix}/{wt_name}"
+            rel_path = f"{workdir}/{wt_name}"
             abs_path = root_path / rel_path
 
             if abs_path.exists():
@@ -500,6 +980,17 @@ def reset(
 
             print(f"  + {rel_path}  (branch {branch})")
             worktree_add(rel_path, branch, base_ref, root)
+
+            entry = ManifestEntry(
+                name=wt_name,
+                branch=branch,
+                path=rel_path,
+                prefix=prefix,
+                base_ref=base_ref,
+                created_at=now_iso(),
+            )
+            add_entry(root, entry)
+            write_agent_context(root, entry)
             created += 1
 
         print(f"\nCreated {created} worktree(s).\n")
@@ -529,12 +1020,16 @@ def pr_comments(
         False, "--json",
         help="Output as structured JSON.",
     ),
+    full: bool = typer.Option(
+        False, "--full",
+        help="Show full comment bodies (no truncation).",
+    ),
 ) -> None:
     """Fetch PR comments (issue + review comments).
 
     Read-only operation, allowed in agent mode.
     """
-    root = ensure_repo_root_cwd()
+    root = _get_root()
 
     # Check gh installation
     if not check_gh_installed():
@@ -606,7 +1101,12 @@ def pr_comments(
                     location = f" ({comment.path})"
 
                 print(f"[{i}] {comment.author}{location} — {comment.created_at}")
-                print(f"    {comment.body[:100]}{'...' if len(comment.body) > 100 else ''}")
+                if full:
+                    # Indent full body
+                    for line in comment.body.splitlines():
+                        print(f"    {line}")
+                else:
+                    print(f"    {comment.body[:100]}{'...' if len(comment.body) > 100 else ''}")
                 if comment.url:
                     print(f"    {comment.url}")
                 print()
@@ -625,29 +1125,29 @@ def doctor() -> None:
     # Check git
     try:
         result = get_repo_root()
-        print(f"✓ git installed")
+        print(f"[OK] git installed")
         print(f"  Repo root: {result}")
     except SystemExit:
-        print("✗ git not found or not in a repository")
+        print("[FAIL] git not found or not in a repository")
 
     print()
 
     # Check gh
     if check_gh_installed():
-        print("✓ gh CLI installed")
+        print("[OK] gh CLI installed")
         root = get_repo_root()
         authenticated, msg = check_gh_auth(root)
         if authenticated:
-            print("  ✓ Authenticated")
+            print("  [OK] Authenticated")
             # Print first line of auth message (usually shows user)
             first_line = msg.split("\n")[0] if msg else ""
             if first_line:
                 print(f"  {first_line}")
         else:
-            print("  ✗ Not authenticated")
+            print("  [FAIL] Not authenticated")
             print("  Run: gh auth login")
     else:
-        print("✗ gh CLI not installed")
+        print("[FAIL] gh CLI not installed")
         print("  Install from: https://cli.github.com/")
 
     print()

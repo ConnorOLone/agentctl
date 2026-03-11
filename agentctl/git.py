@@ -3,10 +3,8 @@ never have to ``os.chdir``."""
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
-from pathlib import Path
 
 from agentctl.model import Worktree
 
@@ -52,17 +50,6 @@ def get_repo_root() -> str:
     return result.stdout.strip()
 
 
-def ensure_repo_root_cwd() -> str:
-    """Get repo root and chdir into it. Returns the repo root path.
-
-    This ensures all repo-relative operations work correctly regardless
-    of where the command was invoked from within the repo.
-    """
-    root = get_repo_root()
-    os.chdir(root)
-    return root
-
-
 # ---------------------------------------------------------------------------
 # worktree operations
 # ---------------------------------------------------------------------------
@@ -75,8 +62,22 @@ def worktree_add(path: str, branch: str, base: str, cwd: str) -> None:
     run_git("worktree", "add", "-b", branch, path, base, cwd=cwd)
 
 
-def worktree_remove(path: str, cwd: str) -> None:
-    run_git("worktree", "remove", "--force", path, cwd=cwd)
+def worktree_remove(path: str, cwd: str, force: bool = False) -> None:
+    args = ["worktree", "remove"]
+    if force:
+        args.append("--force")
+    args.append(path)
+    run_git(*args, cwd=cwd)
+
+
+def worktree_is_dirty(path: str) -> tuple[bool, str]:
+    """Check if a worktree has uncommitted changes.
+
+    Returns (is_dirty, status_output).
+    """
+    result = run_git("status", "--porcelain", cwd=path, check=False)
+    output = result.stdout.strip()
+    return bool(output), output
 
 
 def worktree_list_human(cwd: str) -> str:
@@ -242,3 +243,21 @@ def delete_remote_branch(branch: str, remote: str, cwd: str) -> bool:
     """
     result = run_git("push", remote, "--delete", branch, cwd=cwd, check=False)
     return result.returncode == 0
+
+
+def get_ahead_behind(branch: str, base: str, cwd: str) -> tuple[int, int]:
+    """Return (ahead, behind) counts for *branch* relative to *base*."""
+    result = run_git(
+        "rev-list", "--left-right", "--count", f"{base}...{branch}",
+        cwd=cwd, check=False,
+    )
+    if result.returncode != 0:
+        return 0, 0
+    parts = result.stdout.strip().split()
+    if len(parts) == 2:
+        try:
+            # left-right: left = behind (base ahead), right = ahead (branch ahead)
+            return int(parts[1]), int(parts[0])
+        except ValueError:
+            return 0, 0
+    return 0, 0

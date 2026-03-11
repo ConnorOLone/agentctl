@@ -1,6 +1,9 @@
 # Worktrees directory
 worktrees/
 
+# agentctl state
+.agentctl/
+
 # Python
 __pycache__/
 *.py[cod]

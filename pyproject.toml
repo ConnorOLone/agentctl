@@ -4,13 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agentctl"
-version = "0.1.0"
+version = "0.2.0"
 description = "Git worktree bootstrapper for agentic workflows."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "typer>=0.9",
+    "rich>=13.0",
+    "questionary>=2.0",
 ]
 
 [project.scripts]
